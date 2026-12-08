@@ -24,6 +24,26 @@ class ImageProcessingService:
         return np.array(image, dtype=np.uint8)
 
     @staticmethod
+    def polygon_mask(
+        polygon: Optional[list[list[float]]],
+        width: int,
+        height: int,
+    ) -> Optional[np.ndarray]:
+        """Rasterize an instance polygon in original image coordinates."""
+        if not polygon or len(polygon) < 3 or width <= 0 or height <= 0:
+            return None
+        points = np.array(polygon, dtype=np.float32)
+        if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all():
+            return None
+        points[:, 0] = np.clip(points[:, 0], 0, width - 1)
+        points[:, 1] = np.clip(points[:, 1], 0, height - 1)
+        vertices = np.rint(points).astype(np.int32)
+        canvas = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillPoly(canvas, [vertices], 1)
+        mask = canvas > 0
+        return mask if mask.any() else None
+
+    @staticmethod
     def combine_binary_masks(masks: list[np.ndarray]) -> np.ndarray:
         """Performs a logical OR union over multiple binary masks of identical shape."""
         if not masks:

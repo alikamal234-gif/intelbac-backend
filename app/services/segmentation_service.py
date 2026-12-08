@@ -3,7 +3,6 @@ import io
 import logging
 from typing import Optional
 
-import cv2
 import numpy as np
 from PIL import Image
 
@@ -52,38 +51,13 @@ class SegmentationService:
 
         orig_img = session.original_image
         w, h = orig_img.size
-        image_rgb = image_processor.to_rgb_array(orig_img)
         detection_map = {d["id"]: d for d in session.detection_results}
 
-        needs_sam2 = any(obj_id not in session.automatic_regions for obj_id in selected_object_ids)
-        sam2 = model_registry.sam2_predictor
-        if needs_sam2 and (sam2 is None or not sam2.health_check()):
-            model_registry._load_sam2()
-            sam2 = model_registry.sam2_predictor
-
-        use_sam2 = False
         with StageTimer(
             log, "sam2_segmentation", "SAM 2 Large", "Generating segmentation masks."
         ) as timer:
             try:
-                if needs_sam2:
-                    if sam2 is not None and sam2.health_check():
-                        model_registry.set_running("sam2")
-                        sam2.set_image(image_rgb)
-                        use_sam2 = True
-                        model_registry.set_ready_after_inference("sam2")
-                    else:
-                        timer.warning(
-                            "SAM 2 Large is unavailable; using YOLO instance masks.",
-                            "Check the SAM 2 checkpoint path and package installation.",
-                        )
-
-                segmented_objects: list[SegmentedObject] = []
-                masks_to_combine: list[np.ndarray] = []
-
-                session.masks.clear()
-                session.mask_bytes.clear()
-
+                selected_detections = []
                 for obj_id in selected_object_ids:
                     det = detection_map.get(obj_id)
                     if not det:
@@ -95,44 +69,61 @@ class SegmentationService:
                         )
                         continue
 
-                    box = [
-                        det["bbox"]["x_min"],
-                        det["bbox"]["y_min"],
-                        det["bbox"]["x_max"],
-                        det["bbox"]["y_max"],
-                    ]
-                    mask: Optional[np.ndarray] = None
-                    precomputed_mask = session.automatic_regions.get(obj_id)
-                    if precomputed_mask is not None:
-                        mask = np.asarray(precomputed_mask).astype(bool)
+                    mask = session.automatic_regions.get(obj_id)
+                    if mask is None:
+                        mask = image_processor.polygon_mask(det.get("mask_polygon"), w, h)
+                    else:
+                        mask = np.asarray(mask, dtype=bool)
                         if mask.shape != (h, w):
                             raise ValueError(
                                 f"Stored region mask shape {mask.shape} does not match image {(h, w)}."
                             )
+                    selected_detections.append((obj_id, det, mask))
 
-                    if mask is None and use_sam2:
-                        try:
-                            raw_mask = sam2.predict_box(box)
-                            mask = np.asarray(raw_mask).astype(bool)
-                            if mask.shape != (h, w):
-                                raise ValueError(
-                                    f"SAM 2 returned mask shape {mask.shape}, expected {(h, w)}."
-                                )
-                        except Exception as exc:
-                            model_registry.set_error("sam2", exc)
-                            raise
+                sam2 = None
+                engine = "precomputed instance masks"
+                if any(mask is None for _, _, mask in selected_detections):
+                    sam2 = model_registry.sam2_predictor
+                    if sam2 is None or not sam2.health_check():
+                        model_registry._load_sam2()
+                        sam2 = model_registry.sam2_predictor
+                    if sam2 is not None and sam2.health_check():
+                        model_registry.set_running("sam2")
+                        sam2.set_image(image_processor.to_rgb_array(orig_img))
+                        model_registry.set_ready_after_inference("sam2")
+                        engine = "SAM 2 Large"
+                    else:
+                        sam2 = None
+                        engine = "detection boxes for missing masks"
+                        timer.warning(
+                            "SAM 2 Large is unavailable; using detection boxes for missing masks.",
+                            "Check the SAM 2 checkpoint path and package installation.",
+                        )
 
+                segmented_objects: list[SegmentedObject] = []
+                masks_to_combine: list[np.ndarray] = []
+
+                session.masks.clear()
+                session.mask_bytes.clear()
+
+                for obj_id, det, mask in selected_detections:
                     if mask is None:
-                        mask = np.zeros((h, w), dtype=bool)
-                        polygon = det.get("mask_polygon")
-                        if polygon and len(polygon) > 2:
-                            poly_pts = np.array(polygon, dtype=np.int32)
-                            cv_mask = np.zeros((h, w), dtype=np.uint8)
-                            cv2.fillPoly(cv_mask, [poly_pts], 255)
-                            mask = cv_mask > 0
-                        else:
-                            x1, y1, x2, y2 = [int(v) for v in box]
+                        bbox = det["bbox"]
+                        box = [bbox["x_min"], bbox["y_min"], bbox["x_max"], bbox["y_max"]]
+                        if sam2 is None:
+                            x1, y1, x2, y2 = [int(value) for value in box]
+                            mask = np.zeros((h, w), dtype=bool)
                             mask[max(0, y1):min(h, y2), max(0, x1):min(w, x2)] = True
+                        else:
+                            try:
+                                mask = np.asarray(sam2.predict_box(box), dtype=bool)
+                                if mask.shape != (h, w):
+                                    raise ValueError(
+                                        f"SAM 2 returned mask shape {mask.shape}, expected {(h, w)}."
+                                    )
+                            except Exception as exc:
+                                model_registry.set_error("sam2", exc)
+                                raise
 
                     session.masks[obj_id] = mask
                     masks_to_combine.append(mask)
@@ -164,10 +155,6 @@ class SegmentationService:
                 Image.fromarray(combined, mode="L").save(combined_buf, format="PNG")
                 session.combined_mask_bytes = combined_buf.getvalue()
 
-                if all(obj_id in session.automatic_regions for obj_id in selected_object_ids):
-                    engine = "precomputed instance masks"
-                else:
-                    engine = "SAM 2 Large" if use_sam2 else "YOLO fallback"
                 timer.success(
                     f"Segmentation completed for {len(segmented_objects)} objects "
                     f"using {engine}."

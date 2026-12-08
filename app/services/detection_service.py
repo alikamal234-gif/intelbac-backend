@@ -3,14 +3,13 @@ import io
 import logging
 from typing import Optional
 
-import cv2
-import numpy as np
 from PIL import Image
 
 from app.core.model_loader import model_registry
 from app.core.session_manager import session_manager
 from app.core.processing_logger import ProcessingLogger, ProcessingStatus, StageTimer
 from app.schemas.detection import DetectionResponse, DetectedObject, BoundingBox
+from app.services.image_processing import image_processor
 from app.services.region_fallback_service import region_fallback_service
 
 logger = logging.getLogger(__name__)
@@ -94,7 +93,7 @@ class DetectionService:
                         logger.warning("Could not generate thumbnail for %s: %s", obj_id, exc)
 
                 if orig_img:
-                    precomputed_mask = self._rasterize_polygon(
+                    precomputed_mask = image_processor.polygon_mask(
                         detection.get("mask_polygon"), orig_w, orig_h
                     )
                     if precomputed_mask is not None:
@@ -147,30 +146,5 @@ class DetectionService:
             fallback_used=fallback_used,
             manual_prompts_required=manual_prompts_required,
         )
-
-    @staticmethod
-    def _rasterize_polygon(
-        polygon: Optional[list[list[float]]],
-        width: int,
-        height: int,
-    ) -> Optional[np.ndarray]:
-        """Rasterizes a YOLO instance polygon into a full-resolution binary mask.
-
-        The mask is cached in the session so the segmentation step can reuse it
-        directly instead of re-running the heavyweight SAM 2 image encoder.
-        """
-        if not polygon or len(polygon) < 3:
-            return None
-        points = np.asarray(polygon, dtype=np.float32)
-        if points.ndim != 2 or points.shape[1] != 2 or width <= 0 or height <= 0:
-            return None
-        points = np.round(points).astype(np.int32)
-        points[:, 0] = np.clip(points[:, 0], 0, width - 1)
-        points[:, 1] = np.clip(points[:, 1], 0, height - 1)
-        canvas = np.zeros((height, width), dtype=np.uint8)
-        cv2.fillPoly(canvas, [points], 255)
-        mask = canvas > 0
-        return mask if bool(mask.any()) else None
-
 
 detection_service = DetectionService()

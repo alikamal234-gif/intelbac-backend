@@ -1,6 +1,7 @@
 import io
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -119,6 +120,45 @@ def test_phase5_6_segmentation_and_background_pipeline(client):
     assert download_res.status_code == 200
     assert download_res.headers["content-type"] == "image/png"
     assert len(download_res.content) > 0
+
+
+def test_remove_background_reuses_yolo_polygon_without_refinement(client, monkeypatch):
+    sam2 = Mock()
+    bria = Mock()
+    monkeypatch.setattr(model_registry, "sam2_predictor", sam2)
+    monkeypatch.setattr(model_registry, "bria_model", bria)
+
+    upload = client.post(
+        "/api/v1/images/upload",
+        files={"file": ("yolo.png", generate_test_image_bytes(), "image/png")},
+    )
+    assert upload.status_code == 201
+    session_id = upload.json()["image_id"]
+    try:
+        session = session_manager.get_session(session_id)
+        session.detection_results = detection_results()
+        session.detection_results[0]["mask_polygon"] = [
+            [60, 60], [180, 60], [180, 180], [60, 180],
+        ]
+        selection = {"selected_object_ids": ["obj_rect"]}
+
+        segmentation = client.post(f"/api/v1/segmentation/{session_id}", json=selection)
+        assert segmentation.status_code == 200, segmentation.text
+        sam2.set_image.assert_not_called()
+
+        removal = client.post(f"/api/v1/background/remove/{session_id}", json=selection)
+        assert removal.status_code == 200, removal.text
+        assert removal.json()["refined_with_bria"] is False
+        bria.generate_alpha_matte.assert_not_called()
+
+        result = client.get(removal.json()["result_url"])
+        assert result.status_code == 200
+        with Image.open(io.BytesIO(result.content)) as rgba:
+            assert rgba.mode == "RGBA"
+            assert rgba.getpixel((120, 120)) == (16, 185, 129, 255)
+            assert rgba.getpixel((280, 280))[3] == 0
+    finally:
+        session_manager.cleanup_session(session_id)
 
 
 def test_alpha_constraint_never_leaks_unselected_objects():

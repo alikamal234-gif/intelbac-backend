@@ -21,7 +21,7 @@ class BackgroundService:
         self,
         session_id: str,
         selected_object_ids: list[str],
-        use_bria: bool = True,
+        use_bria: bool = False,
         feather_radius: int = 0,
         processing_id: Optional[str] = None,
     ) -> BackgroundRemovalResponse:
@@ -71,7 +71,7 @@ class BackgroundService:
             raise ValueError("Selected object mask is empty.")
 
         refined_with_bria = False
-        final_alpha = selected_mask.astype(np.float32) / 255.0
+        final_alpha = selected_mask
 
         if use_bria:
             bria = model_registry.bria_model
@@ -122,7 +122,7 @@ class BackgroundService:
                     raise ValueError("Generated PNG has invalid mode or dimensions.")
 
                 buffer = io.BytesIO()
-                rgba_result.save(buffer, format="PNG", optimize=True)
+                rgba_result.save(buffer, format="PNG", compress_level=3)
                 session.processed_rgba = rgba_result
                 session.processed_bytes = buffer.getvalue()
                 png_timer.success(

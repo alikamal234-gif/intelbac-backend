@@ -9,7 +9,7 @@ class BackgroundRemovalRequest(BaseModel):
         description="IDs of objects to keep in final output"
     )
     use_bria_refinement: bool = Field(
-        default=True, 
+        default=False,
         description="Whether to refine edges and hair with BRIA RMBG 2.0"
     )
     feather_radius: int = Field(
