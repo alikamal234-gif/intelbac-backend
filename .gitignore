@@ -1,0 +1,16 @@
+@"
+.env
+.env.*
+!.env.example
+
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+weights/*.pt
+weights/*.pth
+weights/*.onnx
+
+"@ | Set-Content .gitignore
