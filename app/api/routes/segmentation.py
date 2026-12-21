@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import Response
 
 from app.core.session_manager import session_manager
+from app.core.model_loader import ModelUnavailable
 from app.core.processing_logger import ProcessingLogger, ProcessingStatus
 from app.schemas.segmentation import (
     RegionMergeRequest,
@@ -24,7 +25,7 @@ def _require_session(image_id: str, log: ProcessingLogger):
     if not session or not session.original_image:
         log.log(
             "sam2_segmentation",
-            "SAM 2 Large",
+            "SAM 2",
             ProcessingStatus.ERROR,
             "Ephemeral session expired or not found.",
         )
@@ -50,12 +51,14 @@ async def segment_with_prompt(image_id: str, request: PromptSegmentationRequest)
             box=request.box,
             processing_id=image_id,
         )
+    except ModelUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Try selecting the object with different points or a box.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not process this selection. Please try again.")
 
     return PromptSegmentationResponse(
         image_id=image_id,
@@ -113,7 +116,7 @@ async def segment_objects(image_id: str, request: SegmentationRequest):
     if not request.selected_object_ids:
         log.log(
             "sam2_segmentation",
-            "SAM 2 Large",
+            "SAM 2",
             ProcessingStatus.ERROR,
             "Empty object selection rejected.",
         )
@@ -127,7 +130,7 @@ async def segment_objects(image_id: str, request: SegmentationRequest):
     if len(invalid_ids) == len(request.selected_object_ids):
         log.log(
             "sam2_segmentation",
-            "SAM 2 Large",
+            "SAM 2",
             ProcessingStatus.ERROR,
             "None of the selected IDs matched detected objects.",
         )
@@ -143,7 +146,9 @@ async def segment_objects(image_id: str, request: SegmentationRequest):
             selected_object_ids=request.selected_object_ids,
             processing_id=image_id,
         )
+    except ModelUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not isolate this selection. Please try again.")

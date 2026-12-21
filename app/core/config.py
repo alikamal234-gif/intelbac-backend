@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Literal, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 from pathlib import Path
@@ -13,6 +13,9 @@ elif _ROOT_ENV_FILE.is_file():
     _ENV_FILE = str(_ROOT_ENV_FILE)
 else:
     _ENV_FILE = ".env"
+
+
+ProcessingMode = Literal["fast", "quality"]
 
 
 class Settings(BaseSettings):
@@ -47,6 +50,8 @@ class Settings(BaseSettings):
     # AI Device & Precision
     DEVICE: str = Field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
     HALF_PRECISION: bool = False
+    CPU_THREADS: int = Field(default=2, ge=1)
+    MODNET_CHECKPOINT_PATH: str = "weights/modnet.onnx"
     
     # Model 1: YOLO26x-Seg Configuration
     YOLO_MODEL_NAME: str = "yolov8x-seg.pt"
@@ -54,9 +59,19 @@ class Settings(BaseSettings):
     YOLO_CONFIDENCE_THRESHOLD: float = 0.35
     YOLO_IOU_THRESHOLD: float = 0.45
     
-    # Model 2: SAM 2 Large Configuration
+    # Keep the existing Large settings for deployed installations.
+    SAM2_TINY_MODEL_CONFIG: str = "configs/sam2/sam2_hiera_t.yaml"
+    SAM2_TINY_CHECKPOINT_PATH: str = "weights/sam2_hiera_tiny.pt"
     SAM2_MODEL_CONFIG: str = "configs/sam2/sam2_hiera_l.yaml"
     SAM2_CHECKPOINT_PATH: str = "weights/sam2_hiera_large.pt"
+    SAM2_CPU_POINTS_PER_BATCH: int = Field(default=8, ge=1, le=64)
+
+    def sam2_files(self, mode: ProcessingMode) -> tuple[str, Path]:
+        if mode == "fast":
+            return self.SAM2_TINY_MODEL_CONFIG, self.BASE_DIR / self.SAM2_TINY_CHECKPOINT_PATH
+        if mode == "quality":
+            return self.SAM2_MODEL_CONFIG, self.BASE_DIR / self.SAM2_CHECKPOINT_PATH
+        raise ValueError("Unknown processing mode")
     
     # Model 3: BRIA RMBG 2.0 Configuration
     BRIA_MODEL_ID: str = "briaai/RMBG-2.0"

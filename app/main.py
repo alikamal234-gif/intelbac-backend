@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -21,18 +22,27 @@ async def lifespan(app: FastAPI):
     logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION} (Zero Permanent Storage Mode)")
     settings.ensure_directories()
     
-    # Initialize all models once on startup
+    # SAM is loaded only when the first image actually needs it.
     try:
         model_registry.initialize_models()
     except Exception as e:
         logger.warning(f"Notice during startup model initialization: {e}")
         
-    yield
+    async def expire_idle_sessions():
+        while True:
+            await asyncio.sleep(30)
+            await asyncio.to_thread(session_manager.purge_expired)
+
+    cleaner = asyncio.create_task(expire_idle_sessions())
+    try:
+        yield
+    finally:
+        cleaner.cancel()
+        await asyncio.gather(cleaner, return_exceptions=True)
+        for sid in list(session_manager._sessions):
+            session_manager.cleanup_session(sid)
+        await asyncio.to_thread(model_registry.unload_sam2)
     
-    # Cleanup any residual ephemeral files on server shutdown
-    logger.info("Purging all remaining ephemeral sessions on shutdown.")
-    for sid in list(session_manager._sessions.keys()):
-        session_manager.cleanup_session(sid)
     logger.info("Server shutdown complete.")
 
 

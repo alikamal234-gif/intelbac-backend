@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
+from app.core.config import settings
 from app.core.model_loader import model_registry
+from app.core.processing_logger import processing_log_hub
 from app.core.session_manager import session_manager
 from app.main import app
 from app.services.image_processing import image_processor
@@ -52,10 +54,84 @@ def detection_results():
     ]
 
 
-def test_phase5_sam2_loaded_at_startup(client):
+def test_phase5_sam2_loaded_on_demand(client):
     status = model_registry.get_status()
-    assert status["sam2_loaded"] is True
     assert status["yolo_loaded"] is True
+    assert status["sam2_loaded"] == (status["models"]["sam2"]["resident_mode"] is not None)
+
+
+def test_real_quick_portrait(client):
+    """Use the bundled portrait sample without downloading files or contacting external services."""
+    if not (settings.BASE_DIR / settings.MODNET_CHECKPOINT_PATH).is_file():
+        pytest.skip("Optional local portrait weights missing")
+    from ultralytics.utils import ASSETS
+
+    source = ASSETS / "zidane.jpg"
+    if not source.is_file():
+        pytest.skip("Ultralytics sample not bundled in this version")
+    buf = io.BytesIO()
+    with Image.open(source) as sample:
+        sample.crop((754, 0, 1176, 310)).save(buf, format="PNG")
+    response = client.post("/api/v1/images/upload", data={"processing_mode": "fast"},
+                           files={"file": ("portrait.png", buf.getvalue(), "image/png")})
+    assert response.status_code == 201
+    sid = response.json()["image_id"]
+    try:
+        objects = client.post(f"/api/v1/detection/{sid}").json()["objects"]
+        person = next(obj for obj in objects if obj["label"] == "person")
+        selection = {"selected_object_ids": [person["id"]]}
+        assert client.post(f"/api/v1/segmentation/{sid}", json=selection).status_code == 200
+        for _ in range(2):
+            result = client.post(f"/api/v1/background/remove/{sid}", json=selection)
+            assert result.status_code == 200 and result.json()["refined_portrait"]
+        events = processing_log_hub.get_history(sid)
+        assert sum(e.stage == "portrait_matte" and e.duration_ms is not None for e in events) == 1
+        assert not any(e.stage in ("sam2_load", "sam2_embedding") for e in events)
+        image = Image.open(io.BytesIO(client.get(result.json()["result_url"]).content))
+        assert image.mode == "RGBA" and image.size == (422, 310)
+        alpha = np.asarray(image.getchannel("A"))
+        assert alpha.max() == 255 and alpha.min() == 0
+        assert np.count_nonzero((alpha > 0) & (alpha < 255)) > 100
+    finally:
+        session_manager.cleanup_session(sid)
+
+
+def test_real_quick_group_preserves_selected_people(client):
+    if not (settings.BASE_DIR / settings.MODNET_CHECKPOINT_PATH).is_file():
+        pytest.skip("Optional local portrait weights missing")
+    from ultralytics.utils import ASSETS
+
+    source = ASSETS / "bus.jpg"
+    if not source.is_file():
+        pytest.skip("Ultralytics sample not bundled in this version")
+    response = client.post("/api/v1/images/upload", data={"processing_mode": "fast"},
+                           files={"file": ("group.jpg", source.read_bytes(), "image/jpeg")})
+    sid = response.json()["image_id"]
+    try:
+        objects = client.post(f"/api/v1/detection/{sid}").json()["objects"]
+        people = [d["id"] for d in objects if d["label"] == "person"]
+        assert len(people) >= 2
+        session = session_manager.get_session(sid)
+        for ids in (people, [d["id"] for d in objects]):
+            selection = {"selected_object_ids": ids}
+            assert client.post(f"/api/v1/segmentation/{sid}", json=selection).status_code == 200
+            result = client.post(f"/api/v1/background/remove/{sid}", json=selection)
+            assert result.status_code == 200 and result.json()["refined_portrait"]
+            output = Image.open(io.BytesIO(client.get(result.json()["result_url"]).content))
+            assert output.size == session.original_image.size and output.mode == "RGBA"
+            alpha = np.asarray(output.getchannel("A"))
+            for key in ids:
+                opacity = alpha[session.masks[key]]
+                if key in people:
+                    assert np.mean(opacity >= 128) >= 0.8
+                    assert np.any((opacity > 0) & (opacity < 255))
+                else:
+                    assert opacity.min() == 255
+        events = processing_log_hub.get_history(sid)
+        assert sum(e.stage == "portrait_matte" and e.duration_ms is not None for e in events) == 1
+        assert not any(e.stage in ("sam2_load", "sam2_embedding") for e in events)
+    finally:
+        session_manager.cleanup_session(sid)
 
 
 def test_phase5_6_segmentation_and_background_pipeline(client):

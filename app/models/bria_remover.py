@@ -60,7 +60,7 @@ class BRIARemover:
                     "BRIA RMBG 2.0 is a gated model. To enable BRIA alpha refinement, "
                     "accept the model terms at https://huggingface.co/briaai/RMBG-2.0 "
                     "and provide your token in .env as HF_TOKEN. "
-                    "The pipeline continues using high-precision SAM 2 Large segmentation."
+                    "The pipeline continues with the selected segmentation masks."
                 )
             else:
                 logger.error(f"Error initializing BRIA RMBG 2.0: {e}")
@@ -97,9 +97,9 @@ class BRIARemover:
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ])
 
-        input_tensor = transform_pipeline(image.convert("RGB")).unsqueeze(0).to(self.device)
+        input_tensor = transform_pipeline(image if image.mode == "RGB" else image.convert("RGB")).unsqueeze(0).to(self.device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             preds = self.model(input_tensor)[-1].sigmoid().cpu()
 
         pred = preds[0].squeeze()

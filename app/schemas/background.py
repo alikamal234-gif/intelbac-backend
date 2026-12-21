@@ -27,5 +27,6 @@ class BackgroundRemovalResponse(BaseModel):
     width: int
     height: int
     refined_with_bria: bool
+    refined_portrait: bool = False
     execution_time_ms: float
     status: str = "completed"

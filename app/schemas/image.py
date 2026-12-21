@@ -1,6 +1,6 @@
-from pydantic import BaseModel, Field
-from typing import Optional
-from datetime import datetime
+from pydantic import BaseModel
+
+from app.core.config import ProcessingMode
 
 
 class ImageMetadata(BaseModel):
@@ -13,6 +13,7 @@ class ImageMetadata(BaseModel):
 
 class ImageUploadResponse(BaseModel):
     image_id: str
+    processing_mode: ProcessingMode
     processing_id: str
     filename: str
     preview_url: str

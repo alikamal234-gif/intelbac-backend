@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from app.core.model_loader import model_registry, sam2_lock
+from app.core.model_loader import model_registry, SAM_LABELS
 from app.core.processing_logger import ProcessingLogger, ProcessingStatus, StageTimer
 from app.core.session_manager import session_manager
 from app.schemas.detection import DetectedObject, BoundingBox
@@ -17,30 +17,21 @@ logger = logging.getLogger(__name__)
 
 
 def mask_bbox(mask: np.ndarray) -> dict[str, float]:
-    rows, cols = np.nonzero(mask)
-    if len(rows) == 0:
-        return {"x_min": 0.0, "y_min": 0.0, "x_max": 0.0, "y_max": 0.0}
-    height, width = mask.shape
-    return {
-        "x_min": float(np.min(cols)),
-        "y_min": float(np.min(rows)),
-        "x_max": float(min(width, np.max(cols) + 1)),
-        "y_max": float(min(height, np.max(rows) + 1)),
-    }
+    x, y, w, h = cv2.boundingRect(np.asarray(mask, dtype=np.uint8))
+    return {"x_min": float(x), "y_min": float(y), "x_max": float(x + w), "y_max": float(y + h)}
 
 
 def mask_polygon(mask: np.ndarray, max_points: int = 80) -> list[list[float]]:
     binary = mask.astype(np.uint8)
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    box = mask_bbox(mask)
-    fallback = [
-        [box["x_min"], box["y_min"]],
-        [box["x_max"], box["y_min"]],
-        [box["x_max"], box["y_max"]],
-        [box["x_min"], box["y_max"]],
-    ]
     if not contours:
-        return fallback
+        box = mask_bbox(mask)
+        return [
+            [box["x_min"], box["y_min"]],
+            [box["x_max"], box["y_min"]],
+            [box["x_max"], box["y_max"]],
+            [box["x_min"], box["y_max"]],
+        ]
 
     contour = max(contours, key=cv2.contourArea)
     perimeter = cv2.arcLength(contour, True)
@@ -56,38 +47,34 @@ def filter_candidates(raw_masks: list[dict[str, Any]], height: int, width: int) 
     min_area = max(64, int(height * width * 0.0004))
     max_area = int(height * width * 0.94)
     min_side = max(4, int(min(height, width) * 0.01))
-    candidates: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
 
-    for item in raw_masks:
-        mask = np.asarray(item.get("segmentation"))
-        if mask.ndim != 2 or mask.shape != (height, width):
+    def rank(item):
+        return float(item.get("predicted_iou", 0)) * float(item.get("stability_score", 0))
+
+    for item in sorted(raw_masks, key=rank, reverse=True):
+        quality = float(item.get("predicted_iou", 0))
+        stability = float(item.get("stability_score", 0))
+        if quality < 0.6 or stability < 0.75:
             continue
-        mask = mask.astype(bool)
+        mask = item.get("segmentation")
+        if isinstance(mask, dict):
+            from sam2.utils.amg import rle_to_mask
+            if not min_area <= item["area"] <= max_area:
+                continue
+            mask = rle_to_mask(mask)
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != (height, width):
+            continue
         area = int(np.count_nonzero(mask))
-        if area < min_area or area > max_area:
+        if not min_area <= area <= max_area:
             continue
 
         box = mask_bbox(mask)
         if box["x_max"] - box["x_min"] < min_side or box["y_max"] - box["y_min"] < min_side:
             continue
 
-        quality = float(item.get("predicted_iou", 0.0))
-        stability = float(item.get("stability_score", 0.0))
-        if quality < 0.6 or stability < 0.75:
-            continue
-
-        candidates.append(
-            {
-                "mask": mask,
-                "area": area,
-                "quality": quality,
-                "stability": stability,
-            }
-        )
-
-    candidates.sort(key=lambda entry: (entry["quality"] * entry["stability"]), reverse=True)
-    accepted: list[dict[str, Any]] = []
-    for candidate in candidates:
+        candidate = {"mask": mask, "area": area, "quality": quality, "stability": stability}
         duplicate = False
         for existing in accepted:
             intersection = int(np.count_nonzero(candidate["mask"] & existing["mask"]))
@@ -113,81 +100,30 @@ class RegionFallbackService:
         session: Any,
         log: ProcessingLogger,
     ) -> tuple[list[DetectedObject], int]:
-        image_rgb = image_processor.to_rgb_array(session.original_image)
-        height, width = image_rgb.shape[:2]
-
-        sam2 = model_registry.sam2_predictor
-        if sam2 is None or not sam2.health_check():
-            model_registry._load_sam2()
-            sam2 = model_registry.sam2_predictor
-        if sam2 is None or not sam2.health_check():
-            raise RuntimeError("SAM 2 Large is unavailable for automatic mask generation.")
-
-        log.log(
-            "sam2_auto_mask",
-            "SAM 2 Large",
-            ProcessingStatus.RUNNING,
-            "Activating SAM 2 Automatic Mask Generation.",
-        )
-
-        with sam2_lock:
+        mode = session.processing_mode
+        label = SAM_LABELS[mode]
+        width, height = session.original_image.size
+        with model_registry.sam2(session, log) as sam2:
             with StageTimer(
-                log,
-                "sam2_auto_mask",
-                "SAM 2 Large",
-                "Generating automatic candidate masks.",
+                log, "sam2_auto_mask", label, "Activating SAM 2 Automatic Mask Generation."
             ) as timer:
-                try:
-                    model_registry.set_running("sam2")
-                    raw_masks = sam2.generate_automatic_masks(image_rgb)
-                    model_registry.set_ready_after_inference("sam2")
-                except Exception as exc:
-                    model_registry.set_error("sam2", exc)
-                    timer.fail(exc)
-                    raise
-
-        if raw_masks:
-            log.log(
-                "sam2_auto_mask",
-                "SAM 2 Large",
-                ProcessingStatus.SUCCESS,
-                f"SAM 2 generated {len(raw_masks)} candidate masks.",
-            )
-        else:
-            log.log(
-                "sam2_auto_mask",
-                "SAM 2 Large",
-                ProcessingStatus.WARNING,
-                "SAM 2 generated 0 candidate masks.",
-            )
-
-        candidates = filter_candidates(raw_masks, height, width)
-        if candidates:
-            log.log(
-                "sam2_auto_mask",
-                "SAM 2 Large",
-                ProcessingStatus.SUCCESS,
-                f"{len(candidates)} valid regions available for selection.",
-            )
-        else:
-            log.log(
-                "sam2_auto_mask",
-                "SAM 2 Large",
-                ProcessingStatus.WARNING,
-                "SAM 2 automatic segmentation found no useful regions.",
-                detail="Manual positive/negative point prompts are required.",
-            )
-
-        objects: list[DetectedObject] = []
-        for candidate in candidates:
-            objects.append(
-                self._register_region(
-                    session,
-                    candidate["mask"],
-                    source="sam2_region",
-                    confidence=candidate["quality"],
+                raw_masks = sam2.generate_automatic_masks(
+                    image_processor.to_rgb_array(session.original_image), mode
                 )
-            )
+                timer.success(f"Generated {len(raw_masks)} candidate masks.")
+
+        with StageTimer(log, "sam2_filter", label, "Filtering and registering regions.") as timer:
+            candidates = filter_candidates(raw_masks, height, width)
+            objects = [
+                self._register_region(
+                    session, candidate["mask"], source="sam2_region", confidence=candidate["quality"]
+                )
+                for candidate in candidates
+            ]
+            if objects:
+                timer.success(f"{len(objects)} valid regions available for selection.")
+            else:
+                timer.warning("No useful regions. Manual prompts are required.")
 
         log.log(
             "user_selection",
@@ -197,6 +133,7 @@ class RegionFallbackService:
         )
         return objects, len(raw_masks)
 
+    @session_manager.serialized
     def prompt_segment(
         self,
         session_id: str,
@@ -210,8 +147,7 @@ class RegionFallbackService:
         if not session or session.original_image is None:
             raise FileNotFoundError(f"Ephemeral session {session_id} not found or expired.")
 
-        image_rgb = image_processor.to_rgb_array(session.original_image)
-        height, width = image_rgb.shape[:2]
+        width, height = session.original_image.size
         point_pairs = [(float(point.x), float(point.y)) for point in points]
         point_labels = [int(point.label) for point in points]
 
@@ -226,44 +162,20 @@ class RegionFallbackService:
             if box_values[2] <= box_values[0] or box_values[3] <= box_values[1]:
                 raise ValueError("Bounding box must have positive width and height.")
 
-        sam2 = model_registry.sam2_predictor
-        if sam2 is None or not sam2.health_check():
-            model_registry._load_sam2()
-            sam2 = model_registry.sam2_predictor
-        if sam2 is None or not sam2.health_check():
-            raise RuntimeError("SAM 2 Large is unavailable for prompt segmentation.")
+        with model_registry.sam2(session, log) as sam2:
+            with StageTimer(
+                log, "sam2_prompt", SAM_LABELS[session.processing_mode], "Generating prompt mask."
+            ) as timer:
+                raw_mask, score = sam2.predict_points(point_pairs, point_labels, box_values)
+                mask = np.asarray(raw_mask, dtype=bool)
+                if mask.shape != (height, width) or not mask.any():
+                    raise ValueError("No object found. Try different points or a box.")
+                timer.success("Prompt mask generated.")
 
-        with StageTimer(
-            log, "sam2_prompt", "SAM 2 Large", "Generating mask from manual prompts."
-        ) as timer:
-            try:
-                with sam2_lock:
-                    model_registry.set_running("sam2")
-                    sam2.set_image(image_rgb)
-                    raw_mask, score = sam2.predict_points(point_pairs, point_labels, box_values)
-                    model_registry.set_ready_after_inference("sam2")
-                mask = np.asarray(raw_mask).astype(bool)
-                if mask.shape != (height, width):
-                    raise ValueError(
-                        f"SAM 2 prompt mask shape {mask.shape} does not match image {(height, width)}."
-                    )
-                if not np.any(mask):
-                    raise ValueError("Manual SAM 2 prompt produced an empty mask.")
-            except Exception as exc:
-                if not isinstance(exc, ValueError):
-                    model_registry.set_error("sam2", exc)
-                timer.fail(exc)
-                raise
-
-        region = self._register_region(
-            session,
-            mask,
-            source="sam2_prompt",
-            confidence=float(score),
-        )
-        timer.success(f"SAM 2 prompt generated {region.id}.")
+        region = self._register_region(session, mask, source="sam2_prompt", confidence=float(score))
         return region, (time.perf_counter() - started) * 1000.0
 
+    @session_manager.serialized
     def merge_regions(
         self,
         session_id: str,
@@ -275,38 +187,39 @@ class RegionFallbackService:
         if not session or session.original_image is None:
             raise FileNotFoundError(f"Ephemeral session {session_id} not found or expired.")
 
-        masks = [session.automatic_regions.get(region_id) for region_id in region_ids]
-        if any(mask is None for mask in masks):
-            raise ValueError("One or more selected regions no longer exist.")
+        with StageTimer(log, "region_merge", "System", "Merging selected regions.") as timer:
+            masks = [session.automatic_regions.get(region_id) for region_id in region_ids]
+            if any(mask is None for mask in masks):
+                raise ValueError("One or more selected regions no longer exist.")
 
-        combined = image_processor.combine_binary_masks([mask for mask in masks if mask is not None]).astype(bool)
-        if not np.any(combined):
-            raise ValueError("Selected regions produced an empty merged mask.")
+            combined = image_processor.combine_binary_masks([mask for mask in masks if mask is not None]).astype(bool)
+            if not np.any(combined):
+                raise ValueError("Selected regions produced an empty merged mask.")
 
-        for region_id in region_ids:
-            session.automatic_regions.pop(region_id, None)
-            session.region_metadata.pop(region_id, None)
-            session.thumbnails.pop(region_id, None)
-            session.mask_bytes.pop(region_id, None)
-        session.detection_results = [
-            entry for entry in session.detection_results if entry.get("id") not in region_ids
-        ]
+            for region_id in region_ids:
+                session.automatic_regions.pop(region_id, None)
+                session.masks.pop(region_id, None)
+                session.region_metadata.pop(region_id, None)
+                session.thumbnails.pop(region_id, None)
+                session.mask_bytes.pop(region_id, None)
+            if session.combined_ids.intersection(region_ids):
+                session.combined_ids = frozenset()
+                session.combined_mask = session.combined_mask_bytes = None
+            session.detection_results = [
+                entry for entry in session.detection_results if entry.get("id") not in region_ids
+            ]
 
-        region = self._register_region(
-            session,
-            combined,
-            source="sam2_merged",
-            confidence=1.0,
-            label_override=f"Region {session.region_counter} (merged)",
-        )
-        log.log(
-            "region_merge",
-            "SAM 2 Large",
-            ProcessingStatus.SUCCESS,
-            f"Merged {len(region_ids)} regions into {region.id}.",
-        )
-        return region
+            region = self._register_region(
+                session,
+                combined,
+                source="sam2_merged",
+                confidence=1.0,
+                label_override=f"Region {session.region_counter} (merged)",
+            )
+            timer.success(f"Merged {len(region_ids)} regions into {region.id}.")
+            return region
 
+    @session_manager.serialized
     def preview_regions(
         self,
         session_id: str,
@@ -321,23 +234,19 @@ class RegionFallbackService:
         masks = [session.automatic_regions.get(region_id) for region_id in region_ids]
         if any(mask is None for mask in masks):
             raise ValueError("One or more selected regions no longer exist.")
-        combined = image_processor.combine_binary_masks([mask for mask in masks if mask is not None]).astype(bool)
-        if not np.any(combined):
-            raise ValueError("Selected regions produced an empty preview mask.")
+        with StageTimer(log, "region_preview", "System", "Preparing preview.") as timer:
+            combined = image_processor.combine_binary_masks([mask for mask in masks if mask is not None])
+            if not np.any(combined):
+                raise ValueError("Selected regions produced an empty preview mask.")
 
-        base = session.original_image.convert("RGBA")
-        overlay = Image.new("RGBA", base.size, (16, 185, 129, 96))
-        alpha = Image.fromarray(combined.astype(np.uint8) * 255, mode="L")
-        preview = Image.alpha_composite(base, Image.composite(overlay, Image.new("RGBA", base.size, (0, 0, 0, 0)), alpha))
-        buffer = io.BytesIO()
-        preview.convert("RGB").save(buffer, format="PNG")
-        log.log(
-            "region_preview",
-            "System",
-            ProcessingStatus.SUCCESS,
-            f"Generated preview for {len(region_ids)} selected regions.",
-        )
-        return buffer.getvalue()
+            base = session.original_image.convert("RGBA")
+            overlay = Image.new("RGBA", base.size, (16, 185, 129, 96))
+            alpha = Image.fromarray(combined)
+            preview = Image.alpha_composite(base, Image.composite(overlay, Image.new("RGBA", base.size, (0, 0, 0, 0)), alpha))
+            buffer = io.BytesIO()
+            preview.convert("RGB").save(buffer, format="PNG")
+            timer.success(f"Generated preview for {len(region_ids)} selected regions.")
+            return buffer.getvalue()
 
     def _register_region(
         self,
@@ -353,7 +262,7 @@ class RegionFallbackService:
         box = mask_bbox(mask)
         area = int(np.count_nonzero(mask))
 
-        session.automatic_regions[region_id] = mask.astype(bool)
+        session.automatic_regions[region_id] = mask.astype(bool, copy=False)
         session.region_metadata[region_id] = {
             "id": region_id,
             "source": source,

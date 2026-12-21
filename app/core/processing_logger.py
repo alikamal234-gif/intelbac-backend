@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+import psutil
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ class ProcessingEvent(BaseModel):
     status: ProcessingStatus
     message: str
     duration_ms: Optional[float] = None
+    peak_rss_mb: Optional[float] = None
     detail: Optional[str] = None
 
 
@@ -81,6 +83,7 @@ class ProcessingLogHub:
         message: str,
         duration_ms: Optional[float] = None,
         detail: Any = None,
+        peak_rss_mb: Optional[float] = None,
     ) -> ProcessingEvent:
         event = ProcessingEvent(
             processing_id=processing_id,
@@ -90,6 +93,7 @@ class ProcessingLogHub:
             status=status,
             message=message,
             duration_ms=round(duration_ms, 2) if duration_ms is not None else None,
+            peak_rss_mb=peak_rss_mb,
             detail=sanitize_detail(detail),
         )
 
@@ -106,13 +110,14 @@ class ProcessingLogHub:
         }.get(status, logging.INFO)
         logger.log(
             level,
-            "[%s] %s/%s %s: %s%s",
+            "[%s] %s/%s %s: %s%s%s",
             processing_id,
             stage,
             model,
             status.value,
             message,
             f" ({duration_ms:.1f}ms)" if duration_ms is not None else "",
+            f" peak_rss={peak_rss_mb:.1f} MiB" if peak_rss_mb is not None else "",
         )
 
         try:
@@ -161,9 +166,10 @@ class ProcessingLogger:
         message: str,
         duration_ms: Optional[float] = None,
         detail: Any = None,
+        peak_rss_mb: Optional[float] = None,
     ) -> ProcessingEvent:
         return processing_log_hub.emit(
-            self.processing_id, stage, model, status, message, duration_ms, detail
+            self.processing_id, stage, model, status, message, duration_ms, detail, peak_rss_mb
         )
 
     def error(self, stage: str, model: str, exc: Exception, started: float) -> None:
@@ -178,7 +184,11 @@ class ProcessingLogger:
         )
 
 
+_process = psutil.Process()
+
+
 class StageTimer:
+    """Wall time and sampled process RSS (MiB), including temporary CPU tensors."""
     def __init__(
         self,
         log: ProcessingLogger,
@@ -192,13 +202,28 @@ class StageTimer:
         self.running_message = running_message
         self.started = 0.0
         self._failed = False
+        self._done = threading.Event()
+        self._peak = 0
+        self._sampler = threading.Thread(target=self._sample, daemon=True)
+
+    def _sample(self):
+        while not self._done.wait(0.05):
+            self._peak = max(self._peak, _process.memory_info().rss)
+
+    @property
+    def peak_rss_mb(self) -> float:
+        return round(max(self._peak, _process.memory_info().rss) / 1024**2, 2)
 
     def __enter__(self) -> "StageTimer":
+        self._peak = _process.memory_info().rss
+        self._sampler.start()
         self.started = time.perf_counter()
         self.log.log(self.stage, self.model, ProcessingStatus.RUNNING, self.running_message)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        self._done.set()
+        self._sampler.join()
         if exc_type is not None and not self._failed:
             self.fail(exc or RuntimeError(exc_type.__name__))
         return False
@@ -209,7 +234,8 @@ class StageTimer:
 
     def success(self, message: str) -> ProcessingEvent:
         return self.log.log(
-            self.stage, self.model, ProcessingStatus.SUCCESS, message, self.elapsed_ms
+            self.stage, self.model, ProcessingStatus.SUCCESS, message, self.elapsed_ms,
+            peak_rss_mb=self.peak_rss_mb,
         )
 
     def warning(self, message: str, detail: Any = None) -> ProcessingEvent:
@@ -220,6 +246,7 @@ class StageTimer:
             message,
             self.elapsed_ms,
             detail,
+            peak_rss_mb=self.peak_rss_mb,
         )
 
     def fail(self, exc: Exception) -> ProcessingEvent:
@@ -231,4 +258,5 @@ class StageTimer:
             f"{self.stage} failed",
             self.elapsed_ms,
             detail=f"{type(exc).__name__}: {exc}",
+            peak_rss_mb=self.peak_rss_mb,
         )

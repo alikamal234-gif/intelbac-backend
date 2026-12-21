@@ -10,7 +10,9 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import settings
 from app.models.yolo_detector import YOLO26Detector
-from app.models.sam_segmenter import SAM2Segmenter
+from app.core.model_loader import model_registry
+from app.core.processing_logger import ProcessingLogger
+from app.core.session_manager import EphemeralSession
 from app.models.bria_remover import BRIARemover
 from app.services.image_processing import image_processor
 
@@ -49,25 +51,17 @@ def test_yolo_integration():
 
 
 def test_sam2_integration():
-    logger.info("=== Testing Model 2: SAM 2 Large ===")
-    checkpoint = str(settings.BASE_DIR / settings.SAM2_CHECKPOINT_PATH)
-    sam2 = SAM2Segmenter(
-        config_file=settings.SAM2_MODEL_CONFIG,
-        checkpoint_path=checkpoint,
-        device="cpu",
-    )
-    if not sam2.is_ready():
-        logger.info(
-            f"SAM 2 Large checkpoint is not present at '{checkpoint}' (pending download). "
-            "Predictor wrapper is verified and ready to accept weights."
-        )
-        return True
-
-    test_img = create_test_image()
-    sam2.set_image(np.array(test_img))
-    box_prompt = [50.0, 50.0, 180.0, 220.0]
-    mask = sam2.predict_box(box_prompt)
-    logger.info(f"SAM 2 Large inference successful! Generated mask shape: {mask.shape}, sum: {np.sum(mask)}")
+    for mode in ("fast", "quality"):
+        session = EphemeralSession(f"verify-{mode}", settings.EPHEMERAL_TEMP_DIR / f"verify-{mode}", mode)
+        session.original_image = create_test_image()
+        try:
+            with model_registry.sam2(session, ProcessingLogger(session.session_id)) as sam2:
+                mask = sam2.predict_box([50.0, 50.0, 180.0, 220.0])
+                assert mask.shape == (400, 400) and mask.any()
+                logger.info("SAM 2 %s inference successful.", mode)
+        finally:
+            session.destroy()
+            model_registry.unload_sam2()
     return True
 
 
@@ -111,7 +105,7 @@ def main():
     print("\n" + "=" * 50)
     print("PHASE 2 MODEL VERIFICATION SUMMARY:")
     print(f" 1. YOLO26x-Seg Wrapper:        {'PASSED' if yolo_ok else 'FAILED'}")
-    print(f" 2. SAM 2 Large Wrapper:        {'PASSED' if sam2_ok else 'FAILED'}")
+    print(f" 2. SAM 2 Tiny / Large:         {'PASSED' if sam2_ok else 'FAILED'}")
     print(f" 3. BRIA RMBG 2.0 Wrapper:      {'PASSED' if bria_ok else 'FAILED'}")
     print(f" 4. Selection Constraint Logic: {'PASSED' if constraint_ok else 'FAILED'}")
     print("=" * 50)

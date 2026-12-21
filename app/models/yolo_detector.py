@@ -35,9 +35,10 @@ class YOLO26Detector:
         try:
             from ultralytics import YOLO
             
-            # Check if weights file exists locally or fallback to auto-download name
             weights_file = Path(self.weights_path)
-            model_target = str(weights_file) if weights_file.exists() else "yolov8x-seg.pt"
+            if not weights_file.is_file():
+                raise FileNotFoundError("Missing local detector weights.")
+            model_target = str(weights_file)
             
             logger.info(f"Loading YOLO26x-Seg model from '{model_target}' on device '{self.device}'...")
             self.model = YOLO(model_target)

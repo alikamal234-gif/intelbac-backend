@@ -2,6 +2,7 @@ import io
 import sys
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 
@@ -26,11 +27,13 @@ def build_fallback_image() -> bytes:
     return buffer.getvalue()
 
 
-def test_sam2_fallback_prompt_merge_preview_and_background():
+@pytest.mark.parametrize("mode", ["fast", "quality"])
+def test_sam2_fallback_prompt_merge_preview_and_background(mode):
     session_id = None
     try:
         upload = client.post(
             "/api/v1/images/upload",
+            data={"processing_mode": mode},
             files={"file": ("sam2_fallback.png", build_fallback_image(), "image/png")},
         )
         assert upload.status_code == 201, upload.text
@@ -39,6 +42,7 @@ def test_sam2_fallback_prompt_merge_preview_and_background():
         detection = client.post(f"/api/v1/detection/{session_id}")
         assert detection.status_code == 200, detection.text
         detected = detection.json()
+        assert detected["processing_mode"] == mode
         assert detected["mode"] == "sam2_fallback"
         assert detected["fallback_used"] is True
         assert detected["object_count"] >= 2
@@ -76,6 +80,9 @@ def test_sam2_fallback_prompt_merge_preview_and_background():
         assert prompted["status"] == "success"
         assert prompted["region"]["source"] == "sam2_prompt"
         assert prompted["region"]["label"].startswith("Region ")
+        events = client.get(f"/api/v1/processing/{session_id}/logs").json()["events"]
+        assert sum(e["message"] == "Image encoded." for e in events) == 1
+        assert any(e["message"] == "Reused image embedding." for e in events)
 
         merge = client.post(
             f"/api/v1/segmentation/{session_id}/merge",
@@ -108,6 +115,8 @@ def test_sam2_fallback_prompt_merge_preview_and_background():
         assert result.status_code == 200, result.text
         assert result.headers["content-type"] == "image/png"
         assert len(result.content) > 0
+        with Image.open(io.BytesIO(result.content)) as image:
+            assert image.mode == "RGBA" and image.size == (512, 512)
     finally:
         if session_id:
             client.delete(f"/api/v1/images/sessions/{session_id}")

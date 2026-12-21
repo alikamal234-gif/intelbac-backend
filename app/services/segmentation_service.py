@@ -1,169 +1,99 @@
-import time
 import io
-import logging
+import time
 from typing import Optional
 
 import numpy as np
 from PIL import Image
 
-from app.core.model_loader import model_registry, sam2_lock
+from app.core.model_loader import SAM_LABELS, model_registry
 from app.core.session_manager import session_manager
-from app.core.processing_logger import ProcessingLogger, ProcessingStatus, StageTimer
+from app.core.processing_logger import ProcessingLogger, StageTimer
 from app.schemas.segmentation import SegmentationResponse, SegmentedObject
 from app.services.image_processing import image_processor
 
-logger = logging.getLogger(__name__)
+
+def _mask_png(mask: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(mask).save(buf, format="PNG", compress_level=3)
+    return buf.getvalue()
 
 
 class SegmentationService:
-    """
-    Service handling SAM 2 Large precise object segmentation.
-    Generates pixel-level masks for user-selected objects in ephemeral memory.
-    """
-
+    @session_manager.serialized
     def run_segmentation(
         self,
         session_id: str,
         selected_object_ids: list[str],
         processing_id: Optional[str] = None,
     ) -> SegmentationResponse:
-        with sam2_lock:
-            return self._run_segmentation(session_id, selected_object_ids, processing_id)
-
-    def _run_segmentation(
-        self,
-        session_id: str,
-        selected_object_ids: list[str],
-        processing_id: Optional[str],
-    ) -> SegmentationResponse:
         start_time = time.perf_counter()
         log = ProcessingLogger(processing_id or session_id)
-
         session = session_manager.get_session(session_id)
         if not session or session.original_image is None:
-            log.log(
-                "sam2_segmentation",
-                "SAM 2 Large",
-                ProcessingStatus.ERROR,
-                "Session expired before segmentation.",
-            )
-            raise FileNotFoundError(f"Ephemeral session {session_id} not found or expired.")
+            raise FileNotFoundError("Image session expired. Please upload again.")
 
-        orig_img = session.original_image
-        w, h = orig_img.size
-        detection_map = {d["id"]: d for d in session.detection_results}
+        w, h = session.original_image.size
+        mode = session.processing_mode
+        label = SAM_LABELS[mode]
+        detections = {d["id"]: d for d in session.detection_results}
+        ids = [key for key in dict.fromkeys(selected_object_ids) if key in detections]
+        if not ids:
+            raise ValueError("No selected objects found.")
 
-        with StageTimer(
-            log, "sam2_segmentation", "SAM 2 Large", "Generating segmentation masks."
-        ) as timer:
-            try:
-                selected_detections = []
-                for obj_id in selected_object_ids:
-                    det = detection_map.get(obj_id)
-                    if not det:
-                        log.log(
-                            "sam2_segmentation",
-                            "SAM 2 Large",
-                            ProcessingStatus.WARNING,
-                            f"Selected object {obj_id} was not found in detection results.",
-                        )
-                        continue
-
-                    mask = session.automatic_regions.get(obj_id)
+        masks = {}
+        pending = []
+        for key in ids:
+            det = detections[key]
+            mask = session.masks.get(key)
+            if mask is None:
+                # SAM regions already have full-resolution masks. Refine YOLO once in quality.
+                if mode == "fast" or det.get("source", "yolo") != "yolo":
+                    mask = session.automatic_regions.get(key)
                     if mask is None:
                         mask = image_processor.polygon_mask(det.get("mask_polygon"), w, h)
-                    else:
-                        mask = np.asarray(mask, dtype=bool)
-                        if mask.shape != (h, w):
-                            raise ValueError(
-                                f"Stored region mask shape {mask.shape} does not match image {(h, w)}."
-                            )
-                    selected_detections.append((obj_id, det, mask))
+            if mask is None:
+                pending.append(key)
+            else:
+                masks[key] = mask
 
-                sam2 = None
-                engine = "precomputed instance masks"
-                if any(mask is None for _, _, mask in selected_detections):
-                    sam2 = model_registry.sam2_predictor
-                    if sam2 is None or not sam2.health_check():
-                        model_registry._load_sam2()
-                        sam2 = model_registry.sam2_predictor
-                    if sam2 is not None and sam2.health_check():
-                        model_registry.set_running("sam2")
-                        sam2.set_image(image_processor.to_rgb_array(orig_img))
-                        model_registry.set_ready_after_inference("sam2")
-                        engine = "SAM 2 Large"
-                    else:
-                        sam2 = None
-                        engine = "detection boxes for missing masks"
-                        timer.warning(
-                            "SAM 2 Large is unavailable; using detection boxes for missing masks.",
-                            "Check the SAM 2 checkpoint path and package installation.",
-                        )
+        if pending:
+            with model_registry.sam2(session, log) as sam2:
+                with StageTimer(log, "sam2_boxes", label, "Segmenting selection.") as timer:
+                    for key in pending:
+                        bbox = detections[key]["bbox"]
+                        box = [bbox[k] for k in ("x_min", "y_min", "x_max", "y_max")]
+                        mask = np.asarray(sam2.predict_box(box), dtype=bool)
+                        if mask.shape != (h, w) or not mask.any():
+                            raise ValueError("Could not isolate the selection. Try another object.")
+                        masks[key] = mask
+                    timer.success(f"Decoded {len(pending)} boxes.")
 
-                segmented_objects: list[SegmentedObject] = []
-                masks_to_combine: list[np.ndarray] = []
+        with StageTimer(log, "sam2_segmentation", label, "Combining selected masks.") as timer:
+            segmented_objects = []
+            for key in ids:
+                mask = masks[key]
+                if mask.shape != (h, w):
+                    raise ValueError("Invalid mask dimensions.")
+                if key not in session.mask_bytes:
+                    session.mask_bytes[key] = _mask_png(mask.astype(np.uint8) * 255)
+                segmented_objects.append(SegmentedObject(
+                    id=key,
+                    label=detections[key]["label"],
+                    mask_path="ephemeral_memory",
+                    mask_preview_url=f"/api/v1/images/{session_id}/mask/{key}",
+                    area_pixels=int(np.count_nonzero(mask)),
+                ))
 
-                session.masks.clear()
-                session.mask_bytes.clear()
-
-                for obj_id, det, mask in selected_detections:
-                    if mask is None:
-                        bbox = det["bbox"]
-                        box = [bbox["x_min"], bbox["y_min"], bbox["x_max"], bbox["y_max"]]
-                        if sam2 is None:
-                            x1, y1, x2, y2 = [int(value) for value in box]
-                            mask = np.zeros((h, w), dtype=bool)
-                            mask[max(0, y1):min(h, y2), max(0, x1):min(w, x2)] = True
-                        else:
-                            try:
-                                mask = np.asarray(sam2.predict_box(box), dtype=bool)
-                                if mask.shape != (h, w):
-                                    raise ValueError(
-                                        f"SAM 2 returned mask shape {mask.shape}, expected {(h, w)}."
-                                    )
-                            except Exception as exc:
-                                model_registry.set_error("sam2", exc)
-                                raise
-
-                    session.masks[obj_id] = mask
-                    masks_to_combine.append(mask)
-
-                    mask_uint8 = mask.astype(np.uint8) * 255
-                    buf = io.BytesIO()
-                    Image.fromarray(mask_uint8, mode="L").save(buf, format="PNG")
-                    session.mask_bytes[obj_id] = buf.getvalue()
-
-                    segmented_objects.append(
-                        SegmentedObject(
-                            id=obj_id,
-                            label=det.get("label", "selected_object"),
-                            mask_path="ephemeral_memory",
-                            mask_preview_url=f"/api/v1/images/{session_id}/mask/{obj_id}",
-                            area_pixels=int(np.sum(mask)),
-                        )
-                    )
-
-                if not masks_to_combine:
-                    raise ValueError("No valid segmentation masks were generated.")
-
-                combined = image_processor.combine_binary_masks(masks_to_combine)
-                if int(np.count_nonzero(combined)) == 0:
-                    raise ValueError("Segmentation produced an empty foreground mask.")
-
-                session.combined_mask = combined
-                combined_buf = io.BytesIO()
-                Image.fromarray(combined, mode="L").save(combined_buf, format="PNG")
-                session.combined_mask_bytes = combined_buf.getvalue()
-
-                timer.success(
-                    f"Segmentation completed for {len(segmented_objects)} objects "
-                    f"using {engine}."
-                )
-            except Exception as exc:
-                if not isinstance(exc, (ValueError, FileNotFoundError)):
-                    logger.exception("Segmentation failed")
-                timer.fail(exc)
-                raise
+            combined = image_processor.combine_binary_masks(list(masks.values()))
+            if not combined.any():
+                raise ValueError("Segmentation produced an empty foreground mask.")
+            session.masks.update(masks)
+            session.combined_mask = combined
+            session.combined_ids = frozenset(ids)
+            session.combined_mask_bytes = (
+                session.mask_bytes[ids[0]] if len(ids) == 1 else _mask_png(combined)
+            )
+            timer.success(f"Combined {len(ids)} masks, reused {len(ids) - len(pending)}.")
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         return SegmentationResponse(

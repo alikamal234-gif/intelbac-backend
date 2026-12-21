@@ -21,7 +21,7 @@ class ImageProcessingService:
         """Converts PIL Image to RGB uint8 numpy array."""
         if image.mode != "RGB":
             image = image.convert("RGB")
-        return np.array(image, dtype=np.uint8)
+        return np.asarray(image, dtype=np.uint8)
 
     @staticmethod
     def polygon_mask(
@@ -50,8 +50,8 @@ class ImageProcessingService:
             raise ValueError("No masks provided for union.")
         combined = np.zeros_like(masks[0], dtype=bool)
         for m in masks:
-            combined = np.logical_or(combined, m.astype(bool))
-        return combined.astype(np.uint8) * 255
+            np.logical_or(combined, m, out=combined)
+        return np.multiply(combined, 255, dtype=np.uint8)
 
     @staticmethod
     def apply_alpha_matte(
@@ -71,16 +71,17 @@ class ImageProcessingService:
         if alpha_mask.dtype == np.float32 or alpha_mask.dtype == np.float64:
             alpha_uint8 = np.clip(alpha_mask * 255.0, 0, 255).astype(np.uint8)
         else:
-            alpha_uint8 = alpha_mask.astype(np.uint8)
+            alpha_uint8 = alpha_mask.astype(np.uint8, copy=False)
 
         # Ensure spatial dimension match
         if alpha_uint8.shape[:2] != (h, w):
             alpha_uint8 = cv2.resize(alpha_uint8, (w, h), interpolation=cv2.INTER_LINEAR)
 
-        # Optional feathering with Gaussian Blur
+        # Soften inwards only. Blurring outwards exposes the original background RGB.
         if feather_radius > 0:
             ksize = feather_radius * 2 + 1
-            alpha_uint8 = cv2.GaussianBlur(alpha_uint8, (ksize, ksize), 0)
+            blurred = cv2.GaussianBlur(alpha_uint8, (ksize, ksize), 0)
+            alpha_uint8 = np.minimum(alpha_uint8, blurred)
 
         # Create RGBA Image
         r, g, b = rgb_image.split()

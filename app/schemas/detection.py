@@ -1,6 +1,8 @@
 from pydantic import BaseModel, Field
 from typing import Optional
 
+from app.core.config import ProcessingMode
+
 
 class BoundingBox(BaseModel):
     x_min: float
@@ -25,6 +27,7 @@ class DetectedObject(BaseModel):
 
 class DetectionResponse(BaseModel):
     image_id: str
+    processing_mode: ProcessingMode
     object_count: int
     objects: list[DetectedObject]
     execution_time_ms: float

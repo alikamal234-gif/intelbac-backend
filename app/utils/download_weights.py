@@ -1,70 +1,68 @@
-import os
-import sys
-import logging
+"""Explicit installation and verification of local SAM 2 and portrait weights."""
+import argparse
+import hashlib
 from pathlib import Path
+import shutil
+import sys
+from tempfile import NamedTemporaryFile
 import urllib.request
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(levelname)s] - %(message)s")
-logger = logging.getLogger("weight_downloader")
+BACKEND = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(BACKEND))
+from app.core.config import settings
 
-WEIGHTS_DIR = Path(__file__).resolve().parent.parent.parent / "weights"
-
-# Official Pretrained Checkpoint URLs
+BASE_URL = "https://dl.fbaipublicfiles.com/segment_anything_2/072824"
+PORTRAIT_URL = "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx"
+PORTRAIT_SHA256 = "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"
 CHECKPOINTS = {
-    # 1. SAM 2 Large official checkpoint
-    "sam2_hiera_large.pt": "https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_large.pt",
-    # 2. YOLO segmentation official checkpoint (Ultralytics also auto-downloads if missing)
-    "yolov8x-seg.pt": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8x-seg.pt",
+    "fast": ("sam2_hiera_tiny.pt", "65b50056e05bcb13694174f51bb6da89c894b57b75ccdf0ba6352c597c5d1125"),
+    "quality": ("sam2_hiera_large.pt", "7442e4e9b732a508f80e141e7c2913437a3610ee0c77381a66658c3a445df87b"),
 }
 
 
-def download_with_progress(url: str, output_path: Path):
-    """Downloads a file showing progress."""
-    logger.info(f"Downloading {output_path.name} from {url}...")
-    
-    def report_progress(block_num, block_size, total_size):
-        downloaded = block_num * block_size
-        if total_size > 0:
-            percent = downloaded / total_size * 100
-            sys.stdout.write(f"\rProgress: {percent:.1f}% ({downloaded / (1024*1024):.1f}MB / {total_size / (1024*1024):.1f}MB)")
-            sys.stdout.flush()
-
-    try:
-        urllib.request.urlretrieve(url, output_path, reporthook=report_progress)
-        print()
-        logger.info(f"Successfully downloaded {output_path.name} ({output_path.stat().st_size / (1024*1024):.1f} MB)")
-    except Exception as e:
-        logger.error(f"Failed to download {output_path.name}: {e}")
-        if output_path.exists():
-            output_path.unlink()
-        raise
+def verify(path: Path, expected: str) -> None:
+    with path.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest != expected:
+        raise ValueError(f"SHA-256 mismatch for {path.name}. Check the file before replacing it.")
 
 
-def setup_all_weights(download_sam2: bool = False):
-    """Prepares and verifies checkpoints in the weights directory."""
-    WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info(f"Weights destination directory: {WEIGHTS_DIR}")
-
-    # Check YOLO
-    yolo_dest = WEIGHTS_DIR / "yolov8x-seg.pt"
-    if yolo_dest.exists():
-        logger.info(f"YOLO weights verified: {yolo_dest.name} ({yolo_dest.stat().st_size / (1024*1024):.1f} MB)")
+def install(mode: str, download: bool) -> None:
+    if mode == "portrait":
+        path = settings.BASE_DIR / settings.MODNET_CHECKPOINT_PATH
+        url, digest = PORTRAIT_URL, PORTRAIT_SHA256
     else:
-        logger.info("YOLO weights will be auto-cached by Ultralytics or downloaded.")
-
-    # Check SAM 2 Large
-    sam2_dest = WEIGHTS_DIR / "sam2_hiera_large.pt"
-    if sam2_dest.exists():
-        logger.info(f"SAM 2 Large checkpoint verified: {sam2_dest.name} ({sam2_dest.stat().st_size / (1024*1024):.1f} MB)")
+        filename, digest = CHECKPOINTS[mode]
+        _, path = settings.sam2_files(mode)
+        url = f"{BASE_URL}/{filename}"
+    if path.is_file():
+        verify(path, digest)
+    elif download:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Downloading {path.name} ...", flush=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                with temp_path.open("wb") as f:
+                    shutil.copyfileobj(response, f, length=1024 * 1024)
+            verify(temp_path, digest)
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
     else:
-        if download_sam2:
-            download_with_progress(CHECKPOINTS["sam2_hiera_large.pt"], sam2_dest)
-        else:
-            logger.info("SAM 2 Large checkpoint not present. To download automatically, run with --download-sam2")
-
-    logger.info("BRIA RMBG 2.0 is managed and cached directly via Hugging Face Hub (briaai/RMBG-2.0).")
+        raise FileNotFoundError(f"Missing {path}. Run with --download-sam2 or --download-modnet.")
+    print(f"{mode}: verified {path.name} (SHA-256)")
 
 
 if __name__ == "__main__":
-    download_flag = "--download-sam2" in sys.argv
-    setup_all_weights(download_sam2=download_flag)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--download-sam2", action="store_true", help="Download missing files")
+    parser.add_argument("--download-modnet", action="store_true", help="Install the CPU portrait model")
+    parser.add_argument("--mode", choices=["fast", "quality", "both"], default="both")
+    args = parser.parse_args()
+    if args.download_modnet:
+        install("portrait", True)
+    if args.download_sam2 or not args.download_modnet:
+        for mode in CHECKPOINTS if args.mode == "both" else [args.mode]:
+            install(mode, args.download_sam2)
