@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.core.model_loader import model_registry
 from app.core.session_manager import session_manager
-from app.api.routes import upload, detection, segmentation, background, images, processing, models
+from app.api.routes import upload, detection, segmentation, background, images, processing, models, conversion
 
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
@@ -65,6 +65,7 @@ app.add_middleware(
 
 # Include API Routers under /api/v1
 app.include_router(upload.router, prefix="/api/v1")
+app.include_router(conversion.router, prefix="/api/v1")
 app.include_router(images.router, prefix="/api/v1")
 app.include_router(detection.router, prefix="/api/v1")
 app.include_router(segmentation.router, prefix="/api/v1")
